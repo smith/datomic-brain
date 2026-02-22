@@ -1,0 +1,140 @@
+#!/usr/bin/env bash
+# brain — CLI wrapper for the Datomic knowledge database
+#
+# Usage:
+#   brain store --key "some/key" --content "..." [--topic T] [--tags t1,t2] [--source S] [--confidence C]
+#   brain get --key "some/key"
+#   brain search --pattern "regex"
+#   brain topic --topic "name"
+#   brain tag --tag "name"
+#   brain topics
+#   brain keys [--topic "name"]
+#   brain retract --key "some/key"
+#   brain history --key "some/key"
+#   brain server [--port PORT]    — start the background server
+#   brain server-stop             — stop the background server
+
+set -euo pipefail
+
+# Resolve symlinks to find the actual script directory
+SOURCE="${BASH_SOURCE[0]}"
+while [[ -L "$SOURCE" ]]; do
+  DIR="$(cd "$(dirname "$SOURCE")" && pwd)"
+  SOURCE="$(readlink "$SOURCE")"
+  [[ "$SOURCE" != /* ]] && SOURCE="$DIR/$SOURCE"
+done
+SCRIPT_DIR="$(cd "$(dirname "$SOURCE")" && pwd)"
+BRAIN_PORT="${BRAIN_PORT:-19876}"
+BRAIN_PID_FILE="${SCRIPT_DIR}/.brain-server.pid"
+
+export JAVA_HOME="${JAVA_HOME:-$(brew --prefix openjdk@21 2>/dev/null)/libexec/openjdk.jdk/Contents/Home}"
+export PATH="$JAVA_HOME/bin:$PATH"
+
+server_running() {
+  [[ -f "$BRAIN_PID_FILE" ]] && kill -0 "$(cat "$BRAIN_PID_FILE")" 2>/dev/null
+}
+
+start_server() {
+  local port="${1:-$BRAIN_PORT}"
+  if server_running; then
+    echo '{"status":"already-running","port":'"$port"'}' >&2
+    return 0
+  fi
+  cd "$SCRIPT_DIR"
+  nohup clj -M:server "$port" > "${SCRIPT_DIR}/.brain-server.log" 2>&1 &
+  local pid=$!
+  echo "$pid" > "$BRAIN_PID_FILE"
+  # Wait for it to be ready
+  for i in $(seq 1 120); do
+    if nc -z 127.0.0.1 "$port" 2>/dev/null; then
+      echo '{"status":"started","port":'"$port"',"pid":'"$pid"'}'
+      return 0
+    fi
+    sleep 1
+  done
+  echo '{"status":"error","message":"server did not start within 120s"}' >&2
+  return 1
+}
+
+stop_server() {
+  if server_running; then
+    local pid
+    pid=$(cat "$BRAIN_PID_FILE")
+    kill "$pid" 2>/dev/null || true
+    rm -f "$BRAIN_PID_FILE"
+    echo '{"status":"stopped"}'
+  else
+    echo '{"status":"not-running"}'
+  fi
+}
+
+send_to_server() {
+  local json="$1"
+  # Use nc to send a single command to the server
+  echo "$json" | nc -w 5 127.0.0.1 "$BRAIN_PORT" 2>/dev/null
+}
+
+send_cold() {
+  local json="$1"
+  cd "$SCRIPT_DIR"
+  echo "$json" | clj -M:brain 2>/dev/null
+}
+
+build_json() {
+  local command_name="$1"
+  shift
+  
+  # Start building JSON with python3 for safe escaping
+  python3 -c "
+import sys, json
+
+cmd = {'command': '$command_name'}
+args = sys.argv[1:]
+i = 0
+while i < len(args):
+    flag = args[i]
+    if flag == '--key':
+        cmd['key'] = args[i+1]; i += 2
+    elif flag == '--content':
+        cmd['content'] = args[i+1]; i += 2
+    elif flag == '--topic':
+        cmd['topic'] = args[i+1]; i += 2
+    elif flag == '--tags':
+        cmd['tags'] = [t.strip() for t in args[i+1].split(',')]; i += 2
+    elif flag == '--source':
+        cmd['source'] = args[i+1]; i += 2
+    elif flag == '--confidence':
+        cmd['confidence'] = args[i+1]; i += 2
+    elif flag == '--pattern':
+        cmd['pattern'] = args[i+1]; i += 2
+    elif flag == '--tag':
+        cmd['tag'] = args[i+1]; i += 2
+    else:
+        print(f'Unknown option: {flag}', file=sys.stderr)
+        sys.exit(1)
+print(json.dumps(cmd))
+" "$@"
+}
+
+# Main dispatch
+command_name="${1:?Usage: brain <command> [options]}"
+shift
+
+case "$command_name" in
+  server)
+    start_server "${1:-$BRAIN_PORT}"
+    exit 0
+    ;;
+  server-stop)
+    stop_server
+    exit 0
+    ;;
+esac
+
+json_obj=$(build_json "$command_name" "$@")
+
+if ! server_running || ! nc -z 127.0.0.1 "$BRAIN_PORT" 2>/dev/null; then
+  start_server "$BRAIN_PORT" >&2
+fi
+
+send_to_server "$json_obj"

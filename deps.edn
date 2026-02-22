@@ -1,0 +1,5 @@
+{:deps {org.clojure/clojure {:mvn/version "1.12.0"}
+        com.datomic/local {:mvn/version "1.0.291"}
+        org.clojure/data.json {:mvn/version "2.5.1"}}
+ :aliases {:brain  {:main-opts ["-m" "brain.core"]}
+           :server {:main-opts ["-m" "brain.server"]}}}
